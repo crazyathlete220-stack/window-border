@@ -55,10 +55,8 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, strong) NSMutableDictionary<NSNumber *, BorderWindow *> *overlays;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, NSColor *> *assigned;
 @property(nonatomic, strong) NSDictionary<NSString *, NSString *> *configColors;
 @property(nonatomic, strong) NSArray<NSColor *> *palette;
-@property(nonatomic) NSUInteger paletteIndex;
 @property(nonatomic) BOOL enabled;
 @property(nonatomic, copy) NSString *lastOrder;
 @end
@@ -67,7 +65,6 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
 
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     self.overlays = [NSMutableDictionary dictionary];
-    self.assigned = [NSMutableDictionary dictionary];
     self.enabled = YES;
     self.palette = @[
         [NSColor systemRedColor], [NSColor systemOrangeColor], [NSColor systemYellowColor],
@@ -130,8 +127,6 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
 
 - (void)reloadColors:(id)sender {
     [self loadConfig];
-    [self.assigned removeAllObjects];
-    self.paletteIndex = 0;
 }
 
 - (void)quit:(id)sender {
@@ -168,12 +163,20 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
         NSColor *c = [self colorFromHex:hex];
         if (c) return c;
     }
-    NSColor *existing = self.assigned[name];
-    if (existing) return existing;
-    NSColor *c = self.palette[self.paletteIndex % self.palette.count];
-    self.paletteIndex++;
-    self.assigned[name] = c;
-    return c;
+    // Pick from a hash of the name, so an app gets the same color on every
+    // launch no matter which order apps are first seen in.
+    return self.palette[[self stableHash:name] % self.palette.count];
+}
+
+// FNV-1a over the UTF-8 bytes. Unlike -[NSString hash], this is guaranteed to
+// give the same value on every run and macOS version.
+- (uint32_t)stableHash:(NSString *)s {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s.UTF8String; p && *p; p++) {
+        h ^= *p;
+        h *= 16777619u;
+    }
+    return h;
 }
 
 #pragma mark Window tracking
@@ -181,6 +184,20 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
 - (CGFloat)primaryHeight {
     NSArray<NSScreen *> *screens = [NSScreen screens];
     return screens.count ? NSHeight(screens[0].frame) : 0;
+}
+
+// The app's real name. Some apps (e.g. SplashID Safe) show up in CGWindowList
+// with a placeholder owner name like "[ App 0/24610679 pid=80120 ]", which
+// changes every launch (so the app's color does too) and can't be used as a
+// key in colors.json. Such apps may also have an empty localizedName, so fall
+// back to the .app file name, then the executable name, and only last to the
+// window list's name.
+- (NSString *)appNameForPid:(pid_t)pid fallback:(NSString *)fallback {
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    NSString *name = app.localizedName;
+    if (!name.length) name = app.bundleURL.lastPathComponent.stringByDeletingPathExtension;
+    if (!name.length) name = app.executableURL.lastPathComponent;
+    return name.length ? name : (fallback ?: @"");
 }
 
 - (BOOL)shouldSkipOwner:(NSString *)name {
@@ -210,7 +227,8 @@ static const NSTimeInterval kTick = 1.0 / 60.0; // 60 Hz
         if ([w[(id)kCGWindowOwnerPID] intValue] == myPid) continue;     // skip our own
         NSNumber *alpha = w[(id)kCGWindowAlpha];
         if (alpha && alpha.doubleValue <= 0.01) continue;
-        NSString *owner = w[(id)kCGWindowOwnerName] ?: @"";
+        NSString *owner = [self appNameForPid:[w[(id)kCGWindowOwnerPID] intValue]
+                                     fallback:w[(id)kCGWindowOwnerName]];
         if ([self shouldSkipOwner:owner]) continue;
 
         CGRect bounds = CGRectZero;
